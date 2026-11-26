@@ -3,37 +3,38 @@ import hashlib
 import hmac
 import json
 
-ROOT = "enchentes/v1/"
-NODES = ("c1", "c2", "c3", "c4")
-MODES = ("AUTO", "MANUAL_ON", "MANUAL_OFF")
+PREFIXO_MQTT = "estufa/v1/"
+NOS = ("c1", "c2", "c3", "c4")
+MODOS = ("AUTO", "ABRIR", "FECHAR")
 
-def canonical_json(data):
+def json_canonico(dados):
     """Serializa os dados de forma estável para persistência e cálculo do HMAC."""
-    return json.dumps(data, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return json.dumps(dados, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
-def sign_message(key, data):
+def assinar_mensagem(chave, dados):
     """Acrescenta um HMAC-SHA256 que autentica o conteúdo da mensagem."""
-    tag = hmac.new(key.encode(), canonical_json(data).encode(), hashlib.sha256).hexdigest()
-    return {**data, "mac": tag}
+    assinatura = hmac.new(chave.encode(), json_canonico(dados).encode(), hashlib.sha256).hexdigest()
+    return {**dados, "mac": assinatura}
 
-def verify_message(key, message):
+def verificar_assinatura(chave, mensagem):
     """Verifica a autenticação da mensagem sem comparar o HMAC byte a byte com igualdade comum."""
-    data = {field: value for field, value in message.items() if field != "mac"}
-    tag = message.get("mac")
-    return isinstance(tag, str) and hmac.compare_digest(tag, sign_message(key, data)["mac"])
+    dados = {campo: valor for campo, valor in mensagem.items() if campo != "mac"}
+    assinatura = mensagem.get("mac")
+    return isinstance(assinatura, str) and hmac.compare_digest(assinatura, assinar_mensagem(chave, dados)["mac"])
 
-def decide_pump_state(mode, sample, previous):
-    """Calcula o estado da bomba com intertravamento, modo de operação e histerese."""
-    if not sample["gate_open"] or mode == "MANUAL_OFF":
-        return False
-    if mode == "MANUAL_ON":
+def decidir_cobertura(acao, amostra, fechada_antes):
+    """Retorna True para fechada e False para aberta."""
+    chovendo = amostra.get("chovendo")
+    if acao == "FECHAR" or chovendo is True:
         return True
-    level = sample["level_cm"]
-    return level >= 100 or (level >= 80 and sample["rain_mm_h"] >= 35) or (previous and level > 60)
+    # Uma abertura exige leitura recente que confirme tempo seco.
+    if acao == "ABRIR" and chovendo is False:
+        return False
+    return fechada_antes
 
-def find_quorum(votes):
+def buscar_quorum(votos):
     """Retorna a decisão apoiada por três nós distintos ou None se faltar quórum."""
-    for value in (True, False):
-        if sum(vote is value for vote in votes.values()) >= 3:
-            return value
+    for valor in (True, False):
+        if sum(voto is valor for voto in votos.values()) >= 3:
+            return valor
     return None

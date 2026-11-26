@@ -1,26 +1,39 @@
 import unittest
-from system import decide_pump_state, sign_message, verify_message, find_quorum
+from system import assinar_mensagem, buscar_quorum, decidir_cobertura, verificar_assinatura
 
-class Rules(unittest.TestCase):
-    def test_interlock(self):
-        """Verifica a trava da comporta e os limiares de partida e parada."""
-        wet = {"level_cm": 150, "rain_mm_h": 45, "gate_open": False}
-        self.assertFalse(decide_pump_state("MANUAL_ON", wet, False))
-        self.assertTrue(decide_pump_state("AUTO", dict(wet, gate_open=True), False))
-        self.assertTrue(decide_pump_state("AUTO", {"level_cm": 75, "rain_mm_h": 0, "gate_open": True}, True))
-        self.assertFalse(decide_pump_state("AUTO", {"level_cm": 60, "rain_mm_h": 0, "gate_open": True}, True))
 
-    def test_signature(self):
-        """Confirma que alterar o conteúdo invalida a autenticação."""
-        message = sign_message("key", {"id": "a", "pump": True})
-        self.assertTrue(verify_message("key", message))
-        self.assertFalse(verify_message("key", dict(message, pump=False)))
+class TesteRegras(unittest.TestCase):
+    def test_chuva_fecha_cobertura(self):
+        """Confere o fechamento automático e o bloqueio da abertura sob chuva."""
+        self.assertTrue(decidir_cobertura("AUTO", {"chovendo": True}, False))
+        self.assertTrue(decidir_cobertura("ABRIR", {"chovendo": True}, True))
+
+    def test_tempo_seco(self):
+        """Confere que a cobertura fechada só reabre com pedido do operador."""
+        amostra = {"chovendo": False}
+        self.assertTrue(decidir_cobertura("AUTO", amostra, True))
+        self.assertFalse(decidir_cobertura("AUTO", amostra, False))
+        self.assertFalse(decidir_cobertura("ABRIR", amostra, True))
+        self.assertTrue(decidir_cobertura("FECHAR", amostra, False))
+
+    def test_sensor_indisponivel(self):
+        """Confere que uma abertura exige confirmação recente de tempo seco."""
+        self.assertTrue(decidir_cobertura("ABRIR", {}, True))
+        self.assertFalse(decidir_cobertura("AUTO", {}, False))
+        self.assertTrue(decidir_cobertura("FECHAR", {}, False))
+
+    def test_assinatura(self):
+        """Confere que uma alteração invalida o HMAC."""
+        mensagem = assinar_mensagem("chave", {"fechada": True})
+        self.assertTrue(verificar_assinatura("chave", mensagem))
+        self.assertFalse(verificar_assinatura("chave", dict(mensagem, fechada=False)))
 
     def test_quorum(self):
-        """Exige três votos iguais, incluindo quando a decisão é desligar."""
-        self.assertIsNone(find_quorum({"a": True, "b": True, "c": False, "d": False}))
-        self.assertIs(find_quorum({"a": True, "b": False, "c": True, "d": True}), True)
-        self.assertIs(find_quorum({"a": False, "b": False, "c": False}), False)
+        """Confere que qualquer posição exige três votos iguais."""
+        self.assertIsNone(buscar_quorum({"c1": True, "c2": True, "c3": False}))
+        self.assertIs(buscar_quorum({"c1": True, "c2": True, "c3": True}), True)
+        self.assertIs(buscar_quorum({"c1": False, "c2": False, "c3": False}), False)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,53 +1,50 @@
-# Estação de contenção de enchentes urbanas
+# Estufa com cobertura retrátil automática
 
-Trabalho prático de Sistemas Distribuídos. Protótipo local com sensores e bomba simulados, broker MQTT real, quatro controladores em processos independentes e um objeto remoto XML-RPC.
+Trabalho prático de Sistemas Distribuídos. Um sensor simulado publica se está chovendo. A estufa fecha a cobertura ao detectar chuva. Quando o tempo seca, a cobertura permanece fechada até o operador pedir a abertura.
 
-## Executar
+## Executar no Windows
 
-Requer Python 3.12. Na pasta do projeto:
+Abra o PowerShell na pasta do projeto. Com o `uv` instalado (já disponível no ambiente usado neste trabalho):
 
-```sh
-python -m pip install -r requirements.txt
-python demo.py --split
-python -m unittest -v
-python demo.py --verify
+```powershell
+uv venv --python 3.12 --seed
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe demo.py --split
 ```
 
-Use um ambiente virtual para instalar as dependências. O demonstrador abre portas livres em 127.0.0.1, cria um banco SQLite por controlador, gera as chaves em memória e encerra os processos ao sair. Para execução direta, `python runtime.py --help` descreve as opções por processo. O código do cliente está em `client.py`.
+Com uma instalação padrão de Python 3.12, você também pode criar o ambiente com `py -3.12 -m venv .venv`.
 
-## Demonstração em dois terminais no Windows
+O **Monitor** mostra a chuva e a posição confirmada. No **Publicador**, digite:
 
-Execute `python demo.py --split`. A janela Monitor atualiza nível, chuva, comporta e bomba a cada segundo. Na janela Publisher, use `seco`, `chuva` ou `fechar` para trocar o cenário MQTT. No mesmo terminal, use `ligar`, `desligar` ou `auto` para enviar um comando XML-RPC. Para encerrar, digite `sair` no Publisher.
+| Comando | Resultado |
+| --- | --- |
+| `chuva` | Simula chuva. A cobertura fecha automaticamente. |
+| `seco` | Simula tempo seco. A posição é mantida. |
+| `abrir` | Solicita a abertura. Exige uma leitura recente de tempo seco. |
+| `fechar` | Solicita o fechamento manual. |
+| `sair` | Encerra a demo. |
 
-## Demonstrar em aula
+A demo começa em tempo seco com a cobertura aberta. Depois de mudar o cenário, espere o Monitor exibir a leitura antes de mandar um comando. Um retorno `OK` com `fechada: True` depois de `abrir` indica que o atuador confirmou a posição fechada.
 
-1. Abra os dois terminais e observe chuva, nível, comporta, modo e bomba no Monitor.
-2. Em `AUTO`, use `seco` e aguarde a bomba desligar. Use `chuva` para reativá-la.
-3. Digite `fechar` e depois `ligar`. O controlador mantém a bomba desligada pelo intertravamento.
-4. Execute `python demo.py --verify` para mostrar a queda em plena chamada, o voto divergente, a falsificação de identidade e a recusa por falta de quórum.
+## Verificar o trabalho
 
-## Arquitetura
+```powershell
+.\.venv\Scripts\python.exe -m unittest -v
+.\.venv\Scripts\python.exe demo.py --verify
+```
 
-Os sensores publicam em `enchentes/v1/sensor/{field}`. O cliente chama `status()` e `set_mode(modo, id)` via XML-RPC. O middleware captura a telemetria, consulta a bomba e publica a rodada em `round/{node}`. Cada réplica grava a rodada e seu voto antes de publicar em `vote`. Com três votos válidos iguais, o middleware envia `command`; o atuador registra a mudança e publica `ack`. Os tópicos `probe` e `state` consultam a posição atual e recibos anteriores. Todos os tópicos usam o mesmo prefixo e QoS 1.
+A verificação sobe os componentes em processos locais com um broker MQTT real. Ela confere fechamento automático, reabertura manual, queda de réplica, voto divergente, rejeição de identidade inválida, ausência de quórum, repetição de pedido e recuperação do estado após reiniciar o atuador. Cada execução usa portas locais e bancos temporários.
 
-`OK` em `set_mode` significa que a operação foi registrada pelo atuador, incluindo decisões válidas de manter a bomba desligada. Um ID repetido retorna o recibo original. Reusar esse ID com outro modo retorna `ID_CONFLICT`. `NO_QUORUM` significa que o middleware não enviou comando. `UNKNOWN_OUTCOME` significa que houve envio, mas o ACK não foi recebido no prazo. Nesse caso, repita com o mesmo ID.
+## Explicar o código
 
-O modo AUTO liga com comporta aberta e nível a partir de 100 cm, ou a partir de 80 cm com chuva de pelo menos 35 mm/h. Se a bomba já estiver ligada, mantém acima de 60 cm. Comporta fechada ou amostra incompleta força a decisão para desligado. A decisão só chega ao atuador se houver quórum.
+1. Em `system.py`, mostre `decidir_cobertura()`. Chuva ou fechamento manual resulta em cobertura fechada. Abertura manual exige tempo seco. Nos demais casos, a posição se mantém.
+2. Em `client.py`, mostre `ClienteEstufa`. A classe chama `consultar_estado()` e `solicitar_cobertura()` no middleware via XML-RPC.
+3. Em `runtime.py`, mostre `MiddlewareEstufa.solicitar_cobertura()`. O middleware reúne a amostra, pede os votos e aguarda a confirmação do atuador.
+4. No mesmo arquivo, mostre `executar_controlador()` e `executar_atuador()`. A réplica grava seu voto antes de responder. O atuador registra a aplicação antes de confirmar.
+5. Em `demo.py`, mostre `executar_verificacao()` para explicar como os cenários de falha foram testados.
 
-## Plano executado
+## Arquitetura e limites
 
-1. **Modelo do processo.** Definir telemetria, intertravamento, histerese e três modos. Verificar os limites por teste unitário.
-2. **Integração.** Subir broker e processos locais, implementar XML-RPC e a confirmação do atuador. Verificar a chamada ponta a ponta.
-3. **Replicação e segurança.** Fixar o estado de entrada por rodada, persistir nos controladores, autenticar cada voto e agrupar três respostas iguais. Verificar perda, divergência e falsificação.
-4. **Demonstração e entrega.** Executar os testes, documentar as garantias e publicar o código-fonte.
+O sensor publica em `estufa/v1/sensor/chuva`. O middleware envia uma rodada MQTT por réplica com a mesma entrada. São necessários três votos autenticados e iguais entre C1, C2, C3 e C4. O atuador assina os tópicos de comando e consulta. O cliente recebe `OK` após a confirmação do registro pelo atuador. Se o ID for repetido com a mesma ação, ele recupera o recibo anterior.
 
-## Limites
-
-O modelo cobre uma réplica silenciosa ou uma réplica divergente entre quatro. O middleware é o sequenciador confiável e processa uma operação por vez. O broker, o middleware e o atuador são únicos. A replicação cobre os registros das rodadas recebidas, sem sincronização histórica automática para réplicas que ficaram offline. HMAC autentica mensagens no laboratório, sem confidencialidade ou controle de acesso ao broker. Processos no mesmo host compartilham o domínio de falha e pressupõem que o sistema operacional protege suas chaves. Este protótipo simula o acionamento em SQLite. A disponibilidade para atuação física exigiria proteção local independente, inclusive quando o quórum estiver indisponível.
-
-## Referências
-
-- [OASIS MQTT 3.1.1, seções 3.3 e 4.3](https://docs.oasis-open.org/mqtt/mqtt/v3.1.1/os/mqtt-v3.1.1-os.html)
-- [Eclipse Paho MQTT Python Client](https://eclipse.dev/paho/clients/python/docs/)
-
-[Relatório e roteiro de apresentação](Relatorio-Estacao-de-Enchentes.pdf)
+O sensor é único. Uma leitura expira após cinco segundos sem atualização e, sem uma leitura recente de tempo seco, o pedido de abertura mantém a cobertura fechada se ela já estiver fechada. A tolerância a uma falha se aplica às réplicas do controlador. Broker, middleware e atuador têm uma instância cada. Os diários locais guardam as rodadas recebidas e os votos, sem cópia retroativa após uma indisponibilidade. O HMAC autentica mensagens no protótipo local. A cobertura é simulada em SQLite.

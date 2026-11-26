@@ -14,303 +14,308 @@ from xmlrpc.server import SimpleXMLRPCServer
 
 from amqtt.broker import Broker
 import paho.mqtt.client as mqtt
-from system import MODES, NODES, ROOT, canonical_json, decide_pump_state, find_quorum, sign_message, verify_message
+from system import MODOS, NOS, PREFIXO_MQTT, json_canonico, decidir_cobertura, buscar_quorum, assinar_mensagem, verificar_assinatura
 
-LOG = logging.getLogger("enchentes")
+REGISTRO = logging.getLogger("estufa")
 
-def key(name):
+def obter_chave(nome):
     """Lê a chave de autenticação provisionada para o componente."""
-    return os.environ["SD_KEY_" + name.upper()]
+    return os.environ["SD_KEY_" + nome.upper()]
 
-class MqttBus:
-    def __init__(self, port, topics, handler):
+class BarramentoMQTT:
+    def __init__(self, porta, topicos, tratar_mensagem):
         """Conecta ao broker e aguarda a confirmação das assinaturas."""
-        self.ready = threading.Event()
-        self.client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
-        self.client.on_connect = lambda client, user, flags, rc, props: (
-            client.subscribe([(ROOT + topic, 1) for topic in topics])
-            if topics else self.ready.set()
+        self.pronto = threading.Event()
+        self.cliente = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
+        self.cliente.on_connect = lambda cliente, usuario, opcoes, codigo_retorno, propriedades: (
+            cliente.subscribe([(PREFIXO_MQTT + topico, 1) for topico in topicos])
+            if topicos else self.pronto.set()
         )
-        self.client.on_subscribe = lambda client, user, mid, codes, props: self.ready.set()
+        self.cliente.on_subscribe = lambda cliente, usuario, id_mensagem, codigos, propriedades: self.pronto.set()
 
-        def receive(client, user, packet):
-            """Decodifica mensagens MQTT e encaminha objetos válidos ao componente."""
+        # O Paho chama este callback na thread de rede MQTT.
+        def receber(cliente, usuario, pacote):
+            """Decodifica o JSON e encaminha a mensagem ao componente."""
             try:
-                data = json.loads(packet.payload)
-                if isinstance(data, dict):
-                    handler(packet.topic[len(ROOT):], data)
+                dados = json.loads(pacote.payload)
+                if isinstance(dados, dict):
+                    tratar_mensagem(pacote.topic[len(PREFIXO_MQTT):], dados)
             except (ValueError, KeyError, TypeError, OverflowError):
-                LOG.warning("Mensagem inválida em %s", packet.topic)
+                REGISTRO.warning("Mensagem inválida em %s", pacote.topic)
 
-        self.client.on_message = receive
-        self.client.connect("127.0.0.1", port)
-        self.client.loop_start()
-        if not self.ready.wait(5):
-            self.close()
+        self.cliente.on_message = receber
+        self.cliente.connect("127.0.0.1", porta)
+        self.cliente.loop_start()
+        if not self.pronto.wait(5):
+            self.fechar()
             raise TimeoutError("Broker MQTT indisponível")
 
-    def send(self, topic, data):
-        """Publica uma mensagem JSON no prefixo da estação com QoS 1."""
-        return self.client.publish(ROOT + topic, canonical_json(data), qos=1)
+    def publicar(self, topico, dados):
+        """Publica uma mensagem JSON no prefixo da estufa com QoS 1."""
+        return self.cliente.publish(PREFIXO_MQTT + topico, json_canonico(dados), qos=1)
 
-    def close(self):
+    def fechar(self):
         """Encerra a conexão MQTT e aguarda a thread de rede."""
-        self.client.disconnect()
-        self.client.loop_stop()
+        self.cliente.disconnect()
+        self.cliente.loop_stop()
 
-def open_journal(path):
+def abrir_diario(caminho):
     """Abre um diário SQLite local com gravação durável."""
-    db = sqlite3.connect(path, check_same_thread=False)
-    db.execute("PRAGMA journal_mode=WAL")
-    db.execute("PRAGMA synchronous=FULL")
-    db.execute("CREATE TABLE IF NOT EXISTS journal (id TEXT PRIMARY KEY, record TEXT NOT NULL)")
-    return db
+    banco = sqlite3.connect(caminho, check_same_thread=False)
+    banco.execute("PRAGMA journal_mode=WAL")
+    banco.execute("PRAGMA synchronous=FULL")
+    banco.execute("CREATE TABLE IF NOT EXISTS journal (id TEXT PRIMARY KEY, record TEXT NOT NULL)")
+    return banco
 
-def read_record(db, identifier):
+def ler_registro(banco, identificador):
     """Busca o registro de uma rodada ou de um comando pelo identificador."""
-    row = db.execute("SELECT record FROM journal WHERE id=?", (identifier,)).fetchone()
-    return json.loads(row[0]) if row else None
+    linha = banco.execute("SELECT record FROM journal WHERE id=?", (identificador,)).fetchone()
+    return json.loads(linha[0]) if linha else None
 
-def append_record(db, identifier, record):
+def gravar_registro(banco, identificador, registro):
     """Persiste o registro antes de devolver o controle ao chamador."""
-    with db:
-        db.execute("INSERT INTO journal VALUES (?, ?)", (identifier, canonical_json(record)))
+    with banco:
+        banco.execute("INSERT INTO journal VALUES (?, ?)", (identificador, json_canonico(registro)))
 
-async def broker(port):
+async def executar_broker(porta):
     """Executa o broker MQTT local até o encerramento do processo."""
-    server = Broker({
-        "listeners": {"default": {"type": "tcp", "bind": f"127.0.0.1:{port}"}},
+    servidor = Broker({
+        "listeners": {"default": {"type": "tcp", "bind": f"127.0.0.1:{porta}"}},
         "plugins": {"amqtt.plugins.authentication.AnonymousAuthPlugin": {"allow_anonymous": True}},
     })
-    await server.start()
+    await servidor.start()
     try:
         await asyncio.Future()
     finally:
-        await server.shutdown()
+        await servidor.shutdown()
 
-def controller(args):
+def executar_controlador(argumentos):
     """Inicializa uma réplica com diário próprio e chave individual."""
-    db = open_journal(args.data / f"{args.node}.sqlite")
-    bus = None
+    banco = abrir_diario(argumentos.diretorio_dados / f"{argumentos.no}.sqlite")
+    barramento = None
 
-    def handle(topic, request):
+    def tratar(topico, pedido):
         """Autentica a rodada, persiste o voto e aplica a falha de teste configurada."""
-        if not verify_message(key(args.node), request):
+        if not verificar_assinatura(obter_chave(argumentos.no), pedido):
             return
-        round_id = request["round"]
-        record = read_record(db, round_id)
-        if record is None:
-            pump = decide_pump_state(request["mode"], request["sample"], request["previous"])
-            if args.fault == "wrong":
-                pump = not pump
-            vote = sign_message(key(args.node), {"round": round_id, "node": args.node, "pump": pump})
-            record = {"request": request, "vote": vote}
-            append_record(db, round_id, record)
-        if record["request"] != request:
+        id_rodada = pedido["round"]
+        registro = ler_registro(banco, id_rodada)
+        if registro is None:
+            fechada = decidir_cobertura(pedido["acao"], pedido["sample"], pedido["previous"])
+            if argumentos.falha == "wrong":
+                fechada = not fechada
+            voto = assinar_mensagem(obter_chave(argumentos.no), {"round": id_rodada, "node": argumentos.no, "fechada": fechada})
+            registro = {"request": pedido, "vote": voto}
+            # A réplica grava o voto antes de responder, inclusive na simulação de queda.
+            gravar_registro(banco, id_rodada, registro)
+        if registro["request"] != pedido:
             return
-        if args.fault == "crash":
+        if argumentos.falha == "crash":
             os._exit(17)
-        if args.fault == "forge":
-            bus.send("vote", {**record["vote"], "node": "c2"})
+        if argumentos.falha == "forge":
+            barramento.publicar("vote", {**registro["vote"], "node": "c2"})
             return
-        bus.send("vote", record["vote"])
+        barramento.publicar("vote", registro["vote"])
 
-    bus = MqttBus(args.mqtt, [f"round/{args.node}"], handle)
-    wait_for_shutdown(bus)
+    barramento = BarramentoMQTT(argumentos.porta_mqtt, [f"round/{argumentos.no}"], tratar)
+    aguardar_encerramento(barramento)
 
-def actuator(args):
+def executar_atuador(argumentos):
     """Inicializa o atuador simulado com persistência entre reinicializações."""
-    db = open_journal(args.data / "actuator.sqlite")
-    bus = None
+    banco = abrir_diario(argumentos.diretorio_dados / "actuator.sqlite")
+    barramento = None
 
-    def handle(topic, command):
+    def tratar(topico, comando):
         """Responde a consultas e confirma comandos depois de registrar sua aplicação."""
-        if not verify_message(key("command"), command):
+        if not verificar_assinatura(obter_chave("command"), comando):
             return
-        round_id = command["round"]
-        if topic == "probe":
-            row = db.execute("SELECT record FROM journal ORDER BY rowid DESC LIMIT 1").fetchone()
-            current = json.loads(row[0]) if row else {"pump": False, "mode": "AUTO"}
-            lookup_id = command.get("lookup")
-            receipt = read_record(db, lookup_id) if lookup_id else None
-            state = {
-                "round": round_id,
-                "pump": current["pump"],
-                "mode": current["mode"],
-                "receipt": receipt,
+        id_rodada = comando["round"]
+        if topico == "probe":
+            linha = banco.execute("SELECT record FROM journal ORDER BY rowid DESC LIMIT 1").fetchone()
+            estado_atual = json.loads(linha[0]) if linha else {"fechada": False, "acao": "AUTO"}
+            id_consulta = comando.get("lookup")
+            recibo = ler_registro(banco, id_consulta) if id_consulta else None
+            estado = {
+                "round": id_rodada,
+                "fechada": estado_atual["fechada"],
+                "acao": estado_atual["acao"],
+                "receipt": recibo,
             }
-            bus.send("state", sign_message(key("ack"), state))
+            barramento.publicar("state", assinar_mensagem(obter_chave("ack"), estado))
             return
-        identifier = command["id"]
-        previous = read_record(db, identifier)
-        if previous:
-            status = "applied" if (previous["mode"], previous["pump"]) == (
-                command["mode"], command["pump"]) else "conflict"
+        identificador = comando["id"]
+        anterior = ler_registro(banco, identificador)
+        if anterior:
+            situacao = "applied" if (anterior["acao"], anterior["fechada"]) == (
+                comando["acao"], comando["fechada"]) else "conflict"
         else:
-            previous = {"pump": command["pump"], "mode": command["mode"]}
-            append_record(db, identifier, previous)
-            status = "applied"
-        bus.send("ack", sign_message(key("ack"), {"round": round_id, "id": identifier,
-                                           "status": status, **previous}))
+            anterior = {"fechada": comando["fechada"], "acao": comando["acao"]}
+            gravar_registro(banco, identificador, anterior)
+            situacao = "applied"
+        barramento.publicar("ack", assinar_mensagem(obter_chave("ack"), {"round": id_rodada, "id": identificador,
+                                           "status": situacao, **anterior}))
 
-    bus = MqttBus(args.mqtt, ["command", "probe"], handle)
-    wait_for_shutdown(bus)
+    barramento = BarramentoMQTT(argumentos.porta_mqtt, ["command", "probe"], tratar)
+    aguardar_encerramento(barramento)
 
-def wait_for_shutdown(bus):
+def aguardar_encerramento(barramento):
     """Mantém o componente disponível para receber mensagens MQTT."""
     try:
         print("READY", flush=True)
         threading.Event().wait()
     finally:
-        bus.close()
+        barramento.fechar()
 
-class Middleware:
-    def __init__(self, port, vote_timeout):
+class MiddlewareEstufa:
+    def __init__(self, porta, tempo_limite_votos):
         """Inicializa a caixa de entrada do RPC e as assinaturas MQTT."""
-        self.samples = {}
-        self.inbox = queue.Queue()
-        self.timeout = vote_timeout
-        self.bus = MqttBus(port, ["sensor/+", "vote", "ack", "state"], self.receive)
+        self.leitura_chuva = None
+        self.fila_respostas = queue.Queue()
+        self.tempo_limite = tempo_limite_votos
+        self.barramento = BarramentoMQTT(porta, ["sensor/chuva", "vote", "ack", "state"], self.receber)
 
-    def receive(self, topic, message):
+    def receber(self, topico, mensagem):
         """Atualiza sensores autenticados ou enfileira respostas de uma rodada."""
-        if topic.startswith("sensor/"):
-            field = topic.split("/")[1]
-            value = message.get("value")
-            limits = {"level_cm": 500, "rain_mm_h": 400}
-            is_level = field in limits and type(value) is int and 0 <= value <= limits[field]
-            if (is_level or (field == "gate_open" and type(value) is bool)) and verify_message(key("sensor"), message):
-                if message.get("field") == field and abs(time.time() - message["time"]) < 5:
-                    self.samples[field] = (time.monotonic(), value)
+        if topico == "sensor/chuva":
+            chovendo = mensagem.get("chovendo")
+            if type(chovendo) is bool and verificar_assinatura(obter_chave("sensor"), mensagem):
+                if abs(time.time() - mensagem["instante"]) < 5:
+                    self.leitura_chuva = (time.monotonic(), chovendo)
             return
-        self.inbox.put((topic, message))
+        self.fila_respostas.put((topico, mensagem))
 
-    def receive_round_messages(self, round_id, topic, timeout):
+    def receber_respostas_rodada(self, id_rodada, topico, tempo_limite):
         """Consome apenas respostas da rodada e do tópico esperados até o prazo."""
-        deadline = time.monotonic() + timeout
+        prazo = time.monotonic() + tempo_limite
         while True:
             try:
-                channel, data = self.inbox.get(timeout=max(0, deadline - time.monotonic()))
+                canal, dados = self.fila_respostas.get(timeout=max(0, prazo - time.monotonic()))
             except queue.Empty:
                 return
-            if channel == topic and data.get("round") == round_id:
-                yield data
-            if time.monotonic() >= deadline:
+            if canal == topico and dados.get("round") == id_rodada:
+                yield dados
+            if time.monotonic() >= prazo:
                 return
 
-    def state(self, identifier=None):
+    def consultar_atuador(self, identificador=None):
         """Consulta o estado do atuador e, opcionalmente, o recibo de um comando."""
-        round_id = uuid.uuid4().hex
-        self.bus.send("probe", sign_message(key("command"), {"round": round_id, "lookup": identifier}))
-        return next((data for data in self.receive_round_messages(round_id, "state", 1)
-                     if verify_message(key("ack"), data)), None)
+        id_rodada = uuid.uuid4().hex
+        self.barramento.publicar("probe", assinar_mensagem(obter_chave("command"), {"round": id_rodada, "lookup": identificador}))
+        return next((dados for dados in self.receber_respostas_rodada(id_rodada, "state", 1)
+                     if verificar_assinatura(obter_chave("ack"), dados)), None)
 
-    def sample(self):
-        """Retorna apenas os valores de sensores recebidos nos últimos cinco segundos."""
-        return {field: value for field, (received, value) in self.samples.copy().items()
-                if time.monotonic() - received <= 5}
+    def obter_amostra(self):
+        """Retorna a leitura de chuva apenas se recebida nos últimos cinco segundos."""
+        leitura = self.leitura_chuva
+        if leitura is None or time.monotonic() - leitura[0] > 5:
+            return {}
+        return {"chovendo": leitura[1]}
 
-    def status(self):
-        """Combina a telemetria recente com o estado confirmado da bomba."""
-        state = self.state()
-        if state is None:
-            return {"status": "ACTUATOR_OFFLINE", "sample": self.sample()}
-        return {"status": "OK", "sample": self.sample(), "pump": state["pump"], "mode": state["mode"]}
+    def consultar_estado(self):
+        """Combina a telemetria recente com o estado confirmado da cobertura."""
+        estado = self.consultar_atuador()
+        if estado is None:
+            return {"status": "ACTUATOR_OFFLINE", "sample": self.obter_amostra()}
+        return {"status": "OK", "sample": self.obter_amostra(), "fechada": estado["fechada"], "acao": estado["acao"]}
 
-    def set_mode(self, mode, identifier):
+    def solicitar_cobertura(self, acao, identificador):
         """Valida o pedido, coleta quórum e aguarda a confirmação do atuador."""
-        if mode not in MODES or not isinstance(identifier, str) or not 1 <= len(identifier) <= 80:
+        if acao not in MODOS or not isinstance(identificador, str) or not 1 <= len(identificador) <= 80:
             return {"status": "INVALID_REQUEST"}
-        sample = self.sample()
-        # Telemetria ausente ou vencida força o intertravamento para desligado.
-        if len(sample) != 3:
-            sample = {"level_cm": 0, "rain_mm_h": 0, "gate_open": False}
-        previous = self.state(identifier)
-        if previous is None:
+        anterior = self.consultar_atuador(identificador)
+        if anterior is None:
             return {"status": "ACTUATOR_OFFLINE"}
-        receipt = previous.get("receipt")
-        if receipt is not None:
-            status = "OK" if receipt["mode"] == mode else "ID_CONFLICT"
-            return {"status": status, "id": identifier, "pump": receipt["pump"], "replayed": True}
-        round_id = uuid.uuid4().hex
-        request = {"round": round_id, "mode": mode, "sample": sample, "previous": previous["pump"]}
-        for node in NODES:
-            self.bus.send(f"round/{node}", sign_message(key(node), request))
-        votes = {}
+        recibo = anterior.get("receipt")
+        if recibo is not None:
+            situacao = "OK" if recibo["acao"] == acao else "ID_CONFLICT"
+            return {"status": situacao, "id": identificador, "fechada": recibo["fechada"], "replayed": True}
+        id_rodada = uuid.uuid4().hex
+        # Todas as réplicas votam sobre a mesma fotografia da telemetria.
+        pedido = {
+            "round": id_rodada,
+            "acao": acao,
+            "sample": self.obter_amostra(),
+            "previous": anterior["fechada"],
+        }
+        for no in NOS:
+            self.barramento.publicar(f"round/{no}", assinar_mensagem(obter_chave(no), pedido))
+        votos = {}
         # A janela limitada também coleta votos tardios para mostrar divergências.
-        for vote in self.receive_round_messages(round_id, "vote", self.timeout):
-            node = vote.get("node")
-            if node in NODES and type(vote.get("pump")) is bool and verify_message(key(node), vote):
-                votes.setdefault(node, vote["pump"])
-        pump = find_quorum(votes)
-        if pump is None:
-            return {"status": "NO_QUORUM", "votes": votes}
-        command = {"round": round_id, "id": identifier, "mode": mode, "pump": pump}
-        self.bus.send("command", sign_message(key("command"), command))
-        for ack in self.receive_round_messages(round_id, "ack", 1.5):
-            if ack.get("id") == identifier and verify_message(key("ack"), ack):
-                status = "OK" if ack["status"] == "applied" else "ID_CONFLICT"
-                return {"status": status, "id": identifier, "pump": ack["pump"], "votes": votes}
-        return {"status": "UNKNOWN_OUTCOME", "id": identifier, "votes": votes}
+        for voto in self.receber_respostas_rodada(id_rodada, "vote", self.tempo_limite):
+            no = voto.get("node")
+            if no not in NOS or type(voto.get("fechada")) is not bool:
+                continue
+            if verificar_assinatura(obter_chave(no), voto):
+                # QoS 1 pode repetir mensagens. Cada réplica só conta uma vez.
+                votos.setdefault(no, voto["fechada"])
+        fechada = buscar_quorum(votos)
+        if fechada is None:
+            return {"status": "NO_QUORUM", "votes": votos}
+        comando = {"round": id_rodada, "id": identificador, "acao": acao, "fechada": fechada}
+        self.barramento.publicar("command", assinar_mensagem(obter_chave("command"), comando))
+        for confirmacao in self.receber_respostas_rodada(id_rodada, "ack", 1.5):
+            if confirmacao.get("id") == identificador and verificar_assinatura(obter_chave("ack"), confirmacao):
+                situacao = "OK" if confirmacao["status"] == "applied" else "ID_CONFLICT"
+                return {"status": situacao, "id": identificador, "fechada": confirmacao["fechada"], "votes": votos}
+        return {"status": "UNKNOWN_OUTCOME", "id": identificador, "votes": votos}
 
-def serve(args):
+def executar_middleware(argumentos):
     """Atende as chamadas XML-RPC e verifica periodicamente a política automática."""
-    middleware = Middleware(args.mqtt, args.vote_timeout)
-    with SimpleXMLRPCServer(("127.0.0.1", args.rpc), logRequests=False) as server:
-        server.register_function(middleware.status)
-        server.register_function(middleware.set_mode)
-        server.timeout = 0.25
-        next_tick = time.monotonic() + 1
+    intermediario = MiddlewareEstufa(argumentos.porta_mqtt, argumentos.tempo_limite_votos)
+    with SimpleXMLRPCServer(("127.0.0.1", argumentos.porta_rpc), logRequests=False) as servidor:
+        servidor.register_function(intermediario.consultar_estado)
+        servidor.register_function(intermediario.solicitar_cobertura, "solicitar_cobertura")
+        # O servidor atende uma chamada de cada vez. Assim, uma rodada usa a fila por vez.
+        servidor.timeout = 0.25
+        proxima_verificacao = time.monotonic() + 1
         print("READY", flush=True)
         try:
             while True:
-                server.handle_request()
-                if not args.manual and time.monotonic() >= next_tick:
-                    status = middleware.status()
-                    if status.get("mode") in MODES:
-                        sample = status["sample"]
-                        safe = sample if len(sample) == 3 else {"gate_open": False}
-                        mode = status["mode"]
-                        if decide_pump_state(mode, safe, status["pump"]) != status["pump"]:
-                            middleware.set_mode(mode, uuid.uuid4().hex)
-                    next_tick = time.monotonic() + 1
+                servidor.handle_request()
+                if not argumentos.manual and time.monotonic() >= proxima_verificacao:
+                    situacao = intermediario.consultar_estado()
+                    if situacao["status"] == "OK":
+                        fechada = situacao["fechada"]
+                        if decidir_cobertura("AUTO", situacao["sample"], fechada) != fechada:
+                            intermediario.solicitar_cobertura("AUTO", uuid.uuid4().hex)
+                    proxima_verificacao = time.monotonic() + 1
         finally:
-            middleware.bus.close()
+            intermediario.barramento.fechar()
 
-def sensor(args):
-    """Publica as três medições simuladas a cada meio segundo."""
-    bus = MqttBus(args.mqtt, [], lambda *ignored: None)
+def executar_sensor(argumentos):
+    """Publica a leitura simulada de chuva a cada meio segundo."""
+    barramento = BarramentoMQTT(argumentos.porta_mqtt, [], lambda *ignorados: None)
     try:
         print("READY", flush=True)
         while True:
-            for field, value in (("level_cm", args.level), ("rain_mm_h", args.rain), ("gate_open", not args.closed)):
-                sample = sign_message(key("sensor"), {"field": field, "value": value, "time": time.time()})
-                bus.send(f"sensor/{field}", sample).wait_for_publish(2)
+            dados = {"chovendo": argumentos.chovendo, "instante": time.time()}
+            amostra = assinar_mensagem(obter_chave("sensor"), dados)
+            barramento.publicar("sensor/chuva", amostra).wait_for_publish(2)
             time.sleep(0.5)
     finally:
-        bus.close()
+        barramento.fechar()
 
-def main():
+def principal():
     """Interpreta os argumentos e inicia o componente solicitado."""
-    parser = argparse.ArgumentParser()
-    parser.add_argument("role", choices=["broker", "controller", "actuator", "middleware", "sensor"])
-    parser.add_argument("--mqtt", type=int, default=18883)
-    parser.add_argument("--rpc", type=int, default=18080)
-    parser.add_argument("--data", type=Path, default=Path("data"))
-    parser.add_argument("--node", choices=NODES)
-    parser.add_argument("--fault", choices=["crash", "wrong", "forge"])
-    parser.add_argument("--manual", action="store_true", help="Executa decisões apenas sob demanda")
-    parser.add_argument("--vote-timeout", type=float, default=0.8)
-    parser.add_argument("--level", type=int, default=125)
-    parser.add_argument("--rain", type=int, default=42)
-    parser.add_argument("--closed", action="store_true")
-    args = parser.parse_args()
-    if args.role == "broker":
-        asyncio.run(broker(args.mqtt))
+    analisador = argparse.ArgumentParser()
+    analisador.add_argument("componente", metavar="role", choices=["broker", "controller", "actuator", "middleware", "sensor"])
+    analisador.add_argument("--mqtt", dest="porta_mqtt", type=int, default=18883)
+    analisador.add_argument("--rpc", dest="porta_rpc", type=int, default=18080)
+    analisador.add_argument("--data", dest="diretorio_dados", type=Path, default=Path("data"))
+    analisador.add_argument("--node", dest="no", choices=NOS)
+    analisador.add_argument("--fault", dest="falha", choices=["crash", "wrong", "forge"])
+    analisador.add_argument("--manual", action="store_true", help="Executa decisões apenas sob demanda")
+    analisador.add_argument("--vote-timeout", dest="tempo_limite_votos", type=float, default=0.8)
+    analisador.add_argument("--chuva", dest="chovendo", action="store_true")
+    argumentos = analisador.parse_args()
+    if argumentos.componente == "controller" and argumentos.no is None:
+        analisador.error("O controlador exige --node.")
+    if argumentos.componente == "broker":
+        asyncio.run(executar_broker(argumentos.porta_mqtt))
         return
-    args.data.mkdir(parents=True, exist_ok=True)
-    {"controller": controller, "actuator": actuator, "middleware": serve, "sensor": sensor}[args.role](args)
+    argumentos.diretorio_dados.mkdir(parents=True, exist_ok=True)
+    {"controller": executar_controlador, "actuator": executar_atuador, "middleware": executar_middleware, "sensor": executar_sensor}[argumentos.componente](argumentos)
 
 if __name__ == "__main__":
     logging.basicConfig(level=logging.WARNING)
-    main()
+    principal()
